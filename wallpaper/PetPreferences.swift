@@ -101,9 +101,10 @@ enum PetPreferences {
         return min(max(storedValue > 0 ? storedValue : defaultSleepDuration, 5), 10)
     }
 
+    /// The display the user chose, or nil if none has been saved yet.
     static var selectedDisplayIdentifier: String? {
         let storedValue = UserDefaults.standard.string(forKey: selectedDisplayKey)
-        return storedValue?.isEmpty == false ? storedValue : DisplayIdentity.mainDisplayIdentifier
+        return storedValue?.isEmpty == false ? storedValue : nil
     }
 }
 

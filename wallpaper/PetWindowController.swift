@@ -10,6 +10,15 @@ import SpriteKit
 final class PetWindowController: NSWindowController {
     private enum Constants {
         static let windowSize = NSSize(width: 128, height: 128)
+        /// Area the cat actually covers inside the window. Sprites are 50x50 with
+        /// transparent margins; this bounds the opaque pixels of every frame and is
+        /// horizontally centered, so it holds for both facing directions.
+        static let visiblePetRect = NSRect(
+            x: windowSize.width * 0.2,
+            y: windowSize.height * 0.36,
+            width: windowSize.width * 0.6,
+            height: windowSize.height * 0.34
+        )
         static let showcaseWindowSize = NSSize(width: 256, height: 256)
         static let destinationTolerance: CGFloat = 3
         static let minimumPause: TimeInterval = 0.4
@@ -97,9 +106,7 @@ final class PetWindowController: NSWindowController {
     func start() {
         guard movementTimer == nil, let window else { return }
 
-        let screen = selectedDisplay()
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+        let screen = resolveScreen()
         currentScreen = screen
 
         if let screen {
@@ -108,7 +115,7 @@ final class PetWindowController: NSWindowController {
                 ? bottomPathOriginY(in: frame)
                 : frame.minY
             setPetPosition(
-                NSPoint(x: frame.midX - Constants.windowSize.width / 2, y: initialY),
+                NSPoint(x: frame.midX, y: initialY),
                 on: window
             )
             chooseNewDestination(in: frame)
@@ -193,7 +200,9 @@ final class PetWindowController: NSWindowController {
             return
         }
 
-        let mouseIsInsidePet = window.frame.contains(NSEvent.mouseLocation)
+        let mouseIsInsidePet = Constants.visiblePetRect
+            .offsetBy(dx: window.frame.minX, dy: window.frame.minY)
+            .contains(NSEvent.mouseLocation)
         if mouseIsInsidePet != isHovered {
             isHovered = mouseIsInsidePet
             if isHovered {
@@ -325,7 +334,9 @@ final class PetWindowController: NSWindowController {
         showcaseStepEndTime = .infinity
         window.setContentSize(Constants.windowSize)
 
-        if let screen = currentScreen ?? NSScreen.main {
+        // Pick up any display change made while the showcase was playing.
+        currentScreen = resolveScreen()
+        if let screen = currentScreen {
             let frame = movementFrame(for: screen)
             let y = movementRoute == .bottomPath
                 ? bottomPathOriginY(in: frame)
@@ -402,18 +413,21 @@ final class PetWindowController: NSWindowController {
         }
     }
 
+    /// Allowed window origins. The window may overhang the screen edges by its
+    /// transparent margins so that the visible cat can reach them.
     private func movementFrame(for screen: NSScreen) -> NSRect {
         let visibleFrame = screen.visibleFrame
         return NSRect(
-            x: visibleFrame.minX,
-            y: visibleFrame.minY,
-            width: max(0, visibleFrame.width - Constants.windowSize.width),
-            height: max(0, visibleFrame.height - Constants.windowSize.height)
+            x: visibleFrame.minX - Constants.visiblePetRect.minX,
+            y: visibleFrame.minY - Constants.visiblePetRect.minY,
+            width: max(0, visibleFrame.width - Constants.visiblePetRect.width),
+            height: max(0, visibleFrame.height - Constants.visiblePetRect.height)
         )
     }
 
     private func bottomPathOriginY(in movementFrame: NSRect) -> CGFloat {
         let desiredOrigin = movementFrame.minY
+            + Constants.visiblePetRect.minY
             + Constants.bottomPathHeight
             - Constants.windowSize.height / 2
         return min(max(desiredOrigin, movementFrame.minY), movementFrame.maxY)
@@ -434,6 +448,19 @@ final class PetWindowController: NSWindowController {
         return DisplayIdentity.screen(with: identifier)
     }
 
+    /// The chosen display if connected, otherwise a temporary fallback. The fallback
+    /// is never saved, so the pet returns when the chosen display is reconnected.
+    private func resolveScreen() -> NSScreen? {
+        if let selectedScreen = selectedDisplay() {
+            return selectedScreen
+        }
+        if let currentIdentifier = currentScreen.flatMap(DisplayIdentity.identifier(for:)),
+           let connectedScreen = DisplayIdentity.screen(with: currentIdentifier) {
+            return connectedScreen
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
     @objc
     private func selectedPetDidChange() {
         petScene.selectPet(PetPreferences.selectedPet)
@@ -448,6 +475,8 @@ final class PetWindowController: NSWindowController {
     private func petMovementRouteDidChange() {
         movementRoute = PetPreferences.movementRoute
 
+        // finishShowcase() applies the new route.
+        guard !isShowcaseActive else { return }
         guard let window, let screen = currentScreen ?? NSScreen.main else { return }
         let frame = movementFrame(for: screen)
 
@@ -469,6 +498,8 @@ final class PetWindowController: NSWindowController {
 
     @objc
     private func selectedDisplayDidChange() {
+        // finishShowcase() moves the pet to the new display.
+        guard !isShowcaseActive else { return }
         guard let window, let screen = selectedDisplay() else { return }
 
         currentScreen = screen
@@ -489,18 +520,13 @@ final class PetWindowController: NSWindowController {
     private func screenConfigurationDidChange() {
         guard let window else { return }
 
-        if let selectedScreen = selectedDisplay() {
-            currentScreen = selectedScreen
-        } else {
-            currentScreen = NSScreen.main ?? NSScreen.screens.first
-            if let fallbackIdentifier = currentScreen.flatMap(DisplayIdentity.identifier(for:)) {
-                UserDefaults.standard.set(
-                    fallbackIdentifier,
-                    forKey: PetPreferences.selectedDisplayKey
-                )
-            }
+        // The showcase's screen may be gone or resized, so end it and reposition.
+        guard !isShowcaseActive else {
+            finishShowcase(at: ProcessInfo.processInfo.systemUptime)
+            return
         }
 
+        currentScreen = resolveScreen()
         guard let currentScreen else { return }
         let frame = movementFrame(for: currentScreen)
         let origin = petPosition

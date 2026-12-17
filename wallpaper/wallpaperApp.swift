@@ -114,6 +114,11 @@ struct SettingsView: View {
                         Text(display.name)
                             .tag(display.id)
                     }
+
+                    if isSelectedDisplayDisconnected {
+                        Text("Selected display (disconnected)")
+                            .tag(selectedDisplay)
+                    }
                 }
             }
         }
@@ -169,14 +174,18 @@ struct SettingsView: View {
         Slider(value: value, in: range, step: 1)
     }
 
+    private var isSelectedDisplayDisconnected: Bool {
+        !selectedDisplay.isEmpty
+            && !connectedDisplays.contains { $0.id == selectedDisplay }
+    }
+
     private func refreshConnectedDisplays() {
         connectedDisplays = DisplayOption.connected
 
-        guard connectedDisplays.contains(where: { $0.id == selectedDisplay }) else {
-            selectedDisplay = DisplayIdentity.mainDisplayIdentifier
-                ?? connectedDisplays.first?.id
-                ?? ""
-            return
+        // Only fill in a missing choice. A disconnected display stays selected so
+        // the pet can return to it.
+        if selectedDisplay.isEmpty {
+            selectedDisplay = DisplayIdentity.mainDisplayIdentifier ?? ""
         }
     }
 }
