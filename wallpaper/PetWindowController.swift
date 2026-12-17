@@ -23,7 +23,10 @@ final class PetWindowController: NSWindowController {
         static let destinationTolerance: CGFloat = 3
         static let minimumPause: TimeInterval = 0.4
         static let maximumPause: TimeInterval = 1.5
-        static let framesPerSecond: TimeInterval = 60
+        /// Update rate while the pet stands still: enough to notice hover quickly.
+        static let restingFrameRate = CAFrameRateRange(minimum: 8, maximum: 12, preferred: 10)
+        /// Sprite animations run at 15 fps or less, so 30 fps renders them fully.
+        static let spriteFramesPerSecond = 30
         static let bottomPathHeight: CGFloat = 100
         static let specialBehaviorInterval: TimeInterval = 10
         static let minimumSprintInterval: TimeInterval = 15
@@ -49,7 +52,16 @@ final class PetWindowController: NSWindowController {
         ShowcaseStep(animation: .walking, duration: 1, horizontalSpeed: 90),
     ]
 
-    private var movementTimer: Timer?
+    private enum PauseReason {
+        case displaysAsleep
+        case screenLocked
+        case sessionInactive
+    }
+
+    private var displayLink: CADisplayLink?
+    /// True while the display link runs at the display's full rate.
+    private var isAtFullFrameRate = true
+    private var pauseReasons: Set<PauseReason> = []
     private var lastUpdateTime = ProcessInfo.processInfo.systemUptime
     private var pauseUntil = ProcessInfo.processInfo.systemUptime
     private var destination = NSPoint.zero
@@ -71,6 +83,7 @@ final class PetWindowController: NSWindowController {
     private var showcaseStepIndex = 0
     private var showcaseStepEndTime = TimeInterval.infinity
     private let petScene = PetScene(size: Constants.windowSize)
+    private let spriteView = SKView(frame: NSRect(origin: .zero, size: Constants.windowSize))
 
     init() {
         let panel = PetPanel(
@@ -92,8 +105,8 @@ final class PetWindowController: NSWindowController {
 
         super.init(window: panel)
 
-        let spriteView = SKView(frame: NSRect(origin: .zero, size: Constants.windowSize))
         spriteView.allowsTransparency = true
+        spriteView.preferredFramesPerSecond = Constants.spriteFramesPerSecond
         spriteView.presentScene(petScene)
         panel.contentView = spriteView
     }
@@ -104,7 +117,7 @@ final class PetWindowController: NSWindowController {
     }
 
     func start() {
-        guard movementTimer == nil, let window else { return }
+        guard displayLink == nil, let window else { return }
 
         let screen = resolveScreen()
         currentScreen = screen
@@ -126,15 +139,11 @@ final class PetWindowController: NSWindowController {
         nextSpecialBehaviorTime = lastUpdateTime + Constants.specialBehaviorInterval
         scheduleNextSprint(after: lastUpdateTime)
 
-        let timer = Timer(
-            timeInterval: 1 / Constants.framesPerSecond,
-            target: self,
-            selector: #selector(updateMovement),
-            userInfo: nil,
-            repeats: true
-        )
-        movementTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        let link = spriteView.displayLink(target: self, selector: #selector(displayLinkDidFire))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        isAtFullFrameRate = true
+        updateFrameRate()
 
         NotificationCenter.default.addObserver(
             self,
@@ -178,16 +187,35 @@ final class PetWindowController: NSWindowController {
             name: .petShowcaseRequested,
             object: nil
         )
+        observePauseConditions()
     }
 
     func stop() {
-        movementTimer?.invalidate()
-        movementTimer = nil
+        displayLink?.invalidate()
+        displayLink = nil
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
         close()
     }
 
     @objc
+    private func displayLinkDidFire() {
+        updateMovement()
+        updateFrameRate()
+    }
+
+    /// Runs at the display's full rate only while the pet moves on screen.
+    private func updateFrameRate() {
+        let isMoving = isShowcaseActive
+            || petScene.animationState == .walking
+            || petScene.animationState == .running
+        guard let displayLink, isMoving != isAtFullFrameRate else { return }
+
+        isAtFullFrameRate = isMoving
+        displayLink.preferredFrameRateRange = isMoving ? .default : Constants.restingFrameRate
+    }
+
     private func updateMovement() {
         guard let window, let screen = currentScreen ?? NSScreen.main else { return }
 
@@ -254,7 +282,10 @@ final class PetWindowController: NSWindowController {
         petScene.play(isSprinting ? .running : .walking)
         let pointsPerSecond = frame.width / CGFloat(max(screenCrossingDuration, 1))
         let speedMultiplier = isSprinting ? Constants.sprintSpeedMultiplier : 1
-        let step = min(pointsPerSecond * speedMultiplier * deltaTime, distance)
+        // A tick at the resting rate covers up to 0.1 s; moving by all of it would make
+        // the pet jump. Start walking in place and move from the next full-rate tick.
+        let movementDeltaTime = isAtFullFrameRate ? deltaTime : 0
+        let step = min(pointsPerSecond * speedMultiplier * movementDeltaTime, distance)
         let nextOrigin = NSPoint(
             x: origin.x + (deltaX / distance) * step,
             y: origin.y + (deltaY / distance) * step
@@ -459,6 +490,58 @@ final class PetWindowController: NSWindowController {
             return connectedScreen
         }
         return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func observePauseConditions() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let workspaceObservations: [(Notification.Name, Selector)] = [
+            (NSWorkspace.screensDidSleepNotification, #selector(displaysDidSleep)),
+            (NSWorkspace.screensDidWakeNotification, #selector(displaysDidWake)),
+            (NSWorkspace.sessionDidResignActiveNotification, #selector(sessionDidResignActive)),
+            (NSWorkspace.sessionDidBecomeActiveNotification, #selector(sessionDidBecomeActive)),
+        ]
+        for (name, selector) in workspaceObservations {
+            workspaceCenter.addObserver(self, selector: selector, name: name, object: nil)
+        }
+
+        let distributedCenter = DistributedNotificationCenter.default()
+        distributedCenter.addObserver(
+            self,
+            selector: #selector(screenDidLock),
+            name: Notification.Name("com.apple.screenIsLocked"),
+            object: nil
+        )
+        distributedCenter.addObserver(
+            self,
+            selector: #selector(screenDidUnlock),
+            name: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil
+        )
+    }
+
+    @objc private func displaysDidSleep() { setPaused(true, for: .displaysAsleep) }
+    @objc private func displaysDidWake() { setPaused(false, for: .displaysAsleep) }
+    @objc private func screenDidLock() { setPaused(true, for: .screenLocked) }
+    @objc private func screenDidUnlock() { setPaused(false, for: .screenLocked) }
+    @objc private func sessionDidResignActive() { setPaused(true, for: .sessionInactive) }
+    @objc private func sessionDidBecomeActive() { setPaused(false, for: .sessionInactive) }
+
+    /// Stops updates and rendering while any reason applies, such as a locked screen.
+    private func setPaused(_ paused: Bool, for reason: PauseReason) {
+        if paused {
+            pauseReasons.insert(reason)
+        } else {
+            pauseReasons.remove(reason)
+        }
+
+        let shouldPause = !pauseReasons.isEmpty
+        guard displayLink?.isPaused != shouldPause else { return }
+
+        displayLink?.isPaused = shouldPause
+        spriteView.isPaused = shouldPause
+        if !shouldPause {
+            lastUpdateTime = ProcessInfo.processInfo.systemUptime
+        }
     }
 
     @objc
